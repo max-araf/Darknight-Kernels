@@ -91,6 +91,7 @@ jobs:
       stage_darknightsu: ${{ steps.darknightsu.outcome }}
       stage_susfs: ${{ steps.susfs.outcome }}
       stage_config: ${{ steps.configure.outcome }}
+      stage_preflight: ${{ steps.preflight.outcome }}
       stage_compile: ${{ steps.compile.outcome }}
 
     steps:
@@ -352,8 +353,6 @@ jobs:
           #ifdef CONFIG_KSU_SUSFS
               susfs_init();
           #endif
-
-              ksu_module_blacklist_init();
 
               ksu_feature_init();
 
@@ -792,6 +791,27 @@ jobs:
           grep -E 'CONFIG_(KSU|KPM|KPROBES|HEADERS_INSTALL)' "$CFG" | sort > "$DIAG_DIR/ksu_susfs_defconfig.txt" || true
           cat "$DIAG_DIR/ksu_susfs_defconfig.txt"
 
+      - name: Fast pre-flight compile check (DarkNightSu + SuSFS in ~30s)
+        id: preflight
+        run: |
+          KDIR="${{ github.workspace }}/kernel_src"
+          DEFCONFIG="${{ steps.configure.outputs.defconfig }}"
+          cd "$KDIR"
+          export CROSS_COMPILE="${{ github.workspace }}/clang-r450784d/bin/aarch64-linux-gnu-"
+          export CC="${{ github.workspace }}/clang-r450784d/bin/clang"
+          export PATH="${{ github.workspace }}/clang-r450784d/bin:$PATH"
+          export LLVM=1
+          export ARCH=arm64
+          export TARGET_SOC=s5e3830
+          set -o pipefail
+
+          echo "[+] Fast pre-flight check: verifying drivers/kernelsu/ & fs/susfs.o before full build..."
+          make -j"$(nproc --all)" O=out CC="ccache clang" LOCALVERSION="$LOCALVERSION_STR" "$DEFCONFIG"
+          make -j"$(nproc --all)" O=out CC="ccache clang" LOCALVERSION="$LOCALVERSION_STR" prepare
+          make -j"$(nproc --all)" O=out CC="ccache clang" LOCALVERSION="$LOCALVERSION_STR" \
+            drivers/kernelsu/ fs/open.o fs/susfs.o 2>&1 | tee "$DIAG_DIR/preflight.log"
+          echo "[+] Pre-flight PASSED! All DarkNightSu + SuSFS objects compiled cleanly."
+
       - name: Compile & package Boot Header v2 TWRP ZIP + Odin TAR
         id: compile
         run: |
@@ -863,12 +883,13 @@ jobs:
             echo "| DarkNightSu Integration | \`${{ needs.build.outputs.stage_darknightsu || 'skipped' }}\` |"
             echo "| SuSFS v2.4.0 Patching | \`${{ needs.build.outputs.stage_susfs || 'skipped' }}\` |"
             echo "| Defconfig Setup | \`${{ needs.build.outputs.stage_config || 'skipped' }}\` |"
+            echo "| Fast Pre-flight (KSU+SuSFS) | \`${{ needs.build.outputs.stage_preflight || 'skipped' }}\` |"
             echo "| Compile & Package | \`${{ needs.build.outputs.stage_compile || 'skipped' }}\` |"
             echo ""
-            if [ -d diag/rejects ] && [ -n "$(find diag/rejects -type f 2>/dev/null)" ]; then
-              echo "### SuSFS Patch Rejects Found"
+            if [ -f diag/preflight.log ] && [ "${{ needs.build.outputs.stage_preflight }}" != "success" ]; then
+              echo "### Pre-flight Failure Log (last 60 lines)"
               echo '```'
-              find diag/rejects -type f | sed 's|^diag/rejects/||'
+              tail -n 60 diag/preflight.log
               echo '```'
               echo ""
             fi
