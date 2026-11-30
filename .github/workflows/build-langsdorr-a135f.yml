@@ -73,7 +73,7 @@ env:
   LOCALVERSION_STR: ${{ inputs.localversion || '-MAX-ARAF' }}
   DARKNIGHTSU_REF: ${{ inputs.darknightsu_ref || 'main' }}
   SUSFS_BRANCH: ${{ inputs.susfs_branch || 'gki-android13-5.10' }}
-  ENABLE_KPM: ${{ inputs.enable_kpm == false && 'false' || 'true' }}
+  ENABLE_KPM: ${{ github.event_name == 'workflow_dispatch' && inputs.enable_kpm == false && 'false' || 'true' }}
   TOOLCHAIN_CHOICE: ${{ inputs.toolchain || 'zyc-clang-14' }}
 
 jobs:
@@ -451,6 +451,7 @@ jobs:
           #ifdef CONFIG_KSU_SUSFS
           #include <linux/susfs_def.h>
           #endif
+          #include "selinux/selinux.h"
 
           #include "policy/allowlist.h"
           #include "hook/setuid_hook.h"
@@ -808,6 +809,7 @@ jobs:
           echo "[+] Fast pre-flight check: verifying drivers/kernelsu/ & fs/susfs.o before full build..."
           make -j"$(nproc --all)" O=out CC="ccache clang" LOCALVERSION="$LOCALVERSION_STR" "$DEFCONFIG"
           make -j"$(nproc --all)" O=out CC="ccache clang" LOCALVERSION="$LOCALVERSION_STR" prepare
+          make -j"$(nproc --all)" O=out CC="ccache clang" LOCALVERSION="$LOCALVERSION_STR" security/selinux/flask.h security/selinux/av_permissions.h
           make -j"$(nproc --all)" O=out CC="ccache clang" LOCALVERSION="$LOCALVERSION_STR" \
             drivers/kernelsu/ fs/open.o fs/susfs.o 2>&1 | tee "$DIAG_DIR/preflight.log"
           echo "[+] Pre-flight PASSED! All DarkNightSu + SuSFS objects compiled cleanly."
