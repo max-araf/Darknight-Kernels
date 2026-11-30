@@ -31,7 +31,7 @@ on:
       localversion:
         description: "Kernel LOCALVERSION name"
         required: false
-        default: "-Langsdorr"
+        default: "-MAX-ARAF"
       darknightsu_ref:
         description: "DarkNightSu branch, tag, or commit (github.com/max-araf/DarkNightSu)"
         required: false
@@ -70,7 +70,7 @@ env:
   KERNEL_REPO: ${{ inputs.kernel_repo || 'https://github.com/clangsdorff/langsdorffkernel-a13.git' }}
   KERNEL_BRANCH: ${{ inputs.kernel_branch || 'no-oc-root' }}
   VARIANT: ${{ inputs.variant || 'e' }}
-  LOCALVERSION_STR: ${{ inputs.localversion || '-Langsdorr' }}
+  LOCALVERSION_STR: ${{ inputs.localversion || '-MAX-ARAF' }}
   DARKNIGHTSU_REF: ${{ inputs.darknightsu_ref || 'main' }}
   SUSFS_BRANCH: ${{ inputs.susfs_branch || 'gki-android13-5.10' }}
   ENABLE_KPM: ${{ inputs.enable_kpm == false && 'false' || 'true' }}
@@ -117,6 +117,14 @@ jobs:
         with:
           path: ${{ github.workspace }}/clang-r450784d
           key: clang-${{ env.TOOLCHAIN_CHOICE }}-v1
+
+      - name: Cache ccache objects (faster rebuilds)
+        uses: actions/cache@v4
+        with:
+          path: ~/.ccache
+          key: ccache-a135f-5.10-${{ env.KERNEL_BRANCH }}-${{ github.sha }}
+          restore-keys: |
+            ccache-a135f-5.10-${{ env.KERNEL_BRANCH }}-
 
       - name: Download fast Clang toolchain (${{ env.TOOLCHAIN_CHOICE }})
         if: steps.clang_cache.outputs.cache-hit != 'true'
@@ -179,7 +187,7 @@ jobs:
           echo "ksu_commit=$KSU_SHA" >> "$GITHUB_OUTPUT"
           echo "[+] DarkNightSu integrated at commit: $KSU_SHA"
 
-      - name: Integrate SuSFS v2.4.0
+      - name: Integrate SuSFS v2.4.0 & apply DarkNightSu compatibility fixups
         id: susfs
         run: |
           KDIR="${{ github.workspace }}/kernel_src"
@@ -210,7 +218,509 @@ jobs:
           KERN_RC=${PIPESTATUS[0]}
           set -e
 
-          # Collect any .rej files for diagnostics
+          # 4. Surgical fixups for fs/open.c fuzz placement & DarkNightSu SuSFS v2.4.0 rejects
+          python3 - "$KDIR" << 'PYEOF'
+          import pathlib, re, sys
+
+          kdir = pathlib.Path(sys.argv[1])
+          ksu = kdir / "KernelSU" / "kernel"
+
+          # --- Fix 1: fs/open.c (move SuSFS extern block out of access_override_creds() to file scope before do_faccessat) ---
+          open_c = kdir / "fs" / "open.c"
+          txt = open_c.read_text()
+          extern_block = (
+              "#ifdef CONFIG_KSU_SUSFS\n"
+              "extern struct static_key_true ksu_su_compat_enabled;\n"
+              "extern bool __ksu_is_allow_uid_for_current(uid_t uid);\n"
+              "extern int ksu_handle_faccessat(int *dfd, struct filename **filename, int *mode, int *__unused_flags);\n"
+              "#endif\n"
+          )
+          pat_extern = re.compile(
+              r"#ifdef CONFIG_KSU_SUSFS\s*\n"
+              r"extern struct static_key_true ksu_su_compat_enabled;\s*\n"
+              r"extern bool __ksu_is_allow_uid_for_current\(uid_t uid\);\s*\n"
+              r"extern int ksu_handle_faccessat\([^\n]+\);\s*\n"
+              r"#endif\s*\n?",
+              re.M,
+          )
+          if pat_extern.search(txt):
+              txt = pat_extern.sub("", txt, count=1)
+              txt = re.sub(
+                  r"((?:static\s+)?long\s+do_faccessat\s*\()",
+                  extern_block + "\n\\1",
+                  txt,
+                  count=1,
+              )
+              open_c.write_text(txt)
+              print("[FIX] fs/open.c: moved SuSFS extern declarations to file scope before do_faccessat()")
+
+          # --- Fix 2: KernelSU/kernel/core/init.c (SuSFS v2.4.0 + DarkNightSu extensions) ---
+          init_c = ksu / "core" / "init.c"
+          init_c.write_text(r'''#include <linux/export.h>
+          #include <linux/fs.h>
+          #include <linux/kobject.h>
+          #include <linux/module.h>
+          #include <linux/rcupdate.h>
+          #include <linux/sched.h>
+          #include <linux/workqueue.h>
+          #include <linux/moduleparam.h>
+          #ifdef CONFIG_KSU_SUSFS
+          #include <linux/susfs.h>
+          #endif
+
+          #include "policy/allowlist.h"
+          #include "policy/app_profile.h"
+          #include "policy/feature.h"
+          #include "klog.h" // IWYU pragma: keep
+          #include "manager/manager_observer.h"
+          #include "manager/throne_tracker.h"
+          #include "runtime/ksud.h"
+          #include "runtime/ksud_boot.h"
+          #include "feature/sulog.h"
+          #include "supercall/supercall.h"
+          #include "ksu.h"
+          #include "infra/file_wrapper.h"
+          #include "selinux/selinux.h"
+          #include "feature/adb_root.h"
+          #include "feature/selinux_hide.h"
+          #include "feature/avc_spoof.h"
+          #include "feature/uts_spoof.h"
+          #include "feature/shell_su_adb_only.h"
+          #include "feature/module_blacklist.h"
+          #include "infra/symbol_resolver.h"
+          #include "preinit/preinit.h"
+          #include "extension/extension.h"
+          #include "hook/setuid_hook.h"
+          #include "feature/sucompat.h"
+
+          struct cred *ksu_cred;
+
+          #ifdef CONFIG_KSU_DEBUG
+          bool allow_shell = true;
+          #else
+          bool allow_shell = false;
+          #endif
+          module_param(allow_shell, bool, 0);
+
+          bool ksu_no_custom_rc = false;
+          module_param_named(norc, ksu_no_custom_rc, bool, 0);
+
+          static char *spoof_release = NULL;
+          module_param(spoof_release, charp, 0);
+
+          static char *spoof_version = NULL;
+          module_param(spoof_version, charp, 0);
+
+          int __init kernelsu_init(void)
+          {
+              int ret;
+
+              pr_info("welcome to KernelSU version " __stringify(KERNEL_SU_VERSION) ", package name " KSU_PACKAGE_NAME "\n");
+          #ifdef CONFIG_KSU_DEBUG
+              pr_alert("*************************************************************");
+              pr_alert("**     NOTICE NOTICE NOTICE NOTICE NOTICE NOTICE NOTICE    **");
+              pr_alert("**                                                         **");
+              pr_alert("**         You are running KernelSU in DEBUG mode          **");
+              pr_alert("**                                                         **");
+              pr_alert("**     NOTICE NOTICE NOTICE NOTICE NOTICE NOTICE NOTICE    **");
+              pr_alert("*************************************************************");
+          #endif
+              if (allow_shell) {
+                  pr_alert("shell is allowed at init!");
+              }
+
+              ksu_cred = prepare_creds();
+              if (!ksu_cred) {
+                  pr_err("prepare cred failed!\n");
+                  return -ENOSYS;
+              }
+
+              pr_info("initializing symbol resolver\n");
+              ksu_init_symbol_resolver();
+
+              ret = ksu_selinux_inode_init();
+              if (ret) {
+                  put_cred(ksu_cred);
+                  ksu_cred = NULL;
+                  return ret;
+              }
+
+              if (spoof_release || spoof_version) {
+                  ksu_spoof_version(spoof_release, spoof_version);
+              }
+
+          #ifdef CONFIG_KSU_SUSFS
+              susfs_init();
+          #endif
+
+              ksu_module_blacklist_init();
+
+              ksu_feature_init();
+
+              ksu_supercalls_init();
+
+              ksu_sucompat_init();
+
+              ksu_setuid_hook_init();
+
+              ksu_sulog_init();
+
+              ksu_adb_root_init();
+
+              ksu_selinux_hide_init();
+
+              ksu_avc_spoof_init();
+
+              ksu_shell_su_adb_only_init();
+
+              ksu_extension_init();
+              ksu_extension_register_all();
+
+              ksu_allowlist_init();
+
+              ksu_throne_tracker_init();
+
+              ksu_ksud_init();
+
+              ksu_preinit_init();
+
+              ksu_file_wrapper_init();
+
+              return 0;
+          }
+
+          void __exit kernelsu_exit(void)
+          {
+              ksu_supercalls_exit();
+
+              ksu_ksud_exit();
+
+              ksu_preinit_exit();
+
+              synchronize_rcu();
+
+              ksu_observer_exit();
+
+              ksu_throne_tracker_exit();
+
+              ksu_allowlist_exit();
+
+              ksu_shell_su_adb_only_exit();
+              ksu_avc_spoof_exit();
+              ksu_selinux_hide_exit();
+              ksu_adb_root_exit();
+              ksu_sulog_exit();
+              ksu_setuid_hook_exit();
+              ksu_sucompat_exit();
+              ksu_feature_exit();
+              ksu_module_blacklist_exit();
+              ksu_extension_exit();
+
+              put_cred(ksu_cred);
+          }
+
+          module_init(kernelsu_init);
+          module_exit(kernelsu_exit);
+
+          MODULE_LICENSE("GPL");
+          MODULE_AUTHOR("weishu");
+          MODULE_DESCRIPTION("Android KernelSU");
+          #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 13, 0)
+          MODULE_IMPORT_NS("VFS_internal_I_am_really_a_filesystem_and_am_NOT_a_driver");
+          #else
+          MODULE_IMPORT_NS(VFS_internal_I_am_really_a_filesystem_and_am_NOT_a_driver);
+          #endif
+          '''.replace("          ", ""))
+          (ksu / "core" / "init.c.rej").unlink(missing_ok=True)
+          print("[FIX] KernelSU/kernel/core/init.c: updated for SuSFS v2.4.0 + DarkNightSu")
+
+          # --- Fix 3: KernelSU/kernel/hook/setuid_hook.c ---
+          setuid_c = ksu / "hook" / "setuid_hook.c"
+          setuid_c.write_text(r'''#include <linux/compiler.h>
+          #include <linux/version.h>
+          #include <linux/slab.h>
+          #include <linux/task_work.h>
+          #include <linux/thread_info.h>
+          #include <linux/seccomp.h>
+          #include <linux/printk.h>
+          #include <linux/sched.h>
+          #include <linux/sched/signal.h>
+          #include <linux/string.h>
+          #include <linux/types.h>
+          #include <linux/uaccess.h>
+          #include <linux/uidgid.h>
+          #ifdef CONFIG_KSU_SUSFS
+          #include <linux/susfs_def.h>
+          #endif
+
+          #include "policy/allowlist.h"
+          #include "hook/setuid_hook.h"
+          #include "klog.h" // IWYU pragma: keep
+          #include "manager/manager_identity.h"
+          #include "infra/seccomp_cache.h"
+          #include "supercall/supercall.h"
+          #include "feature/kernel_umount.h"
+          #include "feature/mount_hide.h"
+
+          extern u32 susfs_zygote_sid;
+          extern u32 susfs_zygote_next_sid;
+          extern void disable_seccomp(void);
+          extern struct work_struct susfs_extra_works;
+
+          static inline void ksu_handle_extra_susfs_work(void)
+          {
+              if (work_pending(&susfs_extra_works))
+                  return;
+
+              schedule_work(&susfs_extra_works);
+          }
+
+          static int handle_zygote_setresuid(uid_t ruid)
+          {
+              if (is_isolated_process(ruid)) {
+                  susfs_set_current_proc_no_su();
+                  susfs_set_current_proc_umounted();
+                  goto do_umount;
+              }
+
+              if (likely(ksu_is_manager_appid_valid()) && unlikely(is_uid_manager(ruid))) {
+                  disable_seccomp();
+                  pr_info("install fd for manager: %d\n", ruid);
+                  ksu_install_fd();
+                  return 0;
+              }
+
+              if (likely(is_appuid(ruid) && ksu_uid_should_umount(ruid))) {
+                  susfs_set_current_proc_no_su();
+                  susfs_set_current_proc_umounted();
+                  goto do_umount;
+              }
+
+              if (ksu_is_allow_uid_for_current(ruid)) {
+                  disable_seccomp();
+                  return 0;
+              }
+
+              susfs_set_current_proc_no_su();
+              return 0;
+
+          do_umount:
+              ksu_handle_umount(current_uid().val, ruid);
+              ksu_handle_extra_susfs_work();
+              return 0;
+          }
+
+          static int handle_zygote_next_setresuid(uid_t ruid)
+          {
+              if (is_isolated_process(ruid)) {
+                  susfs_set_current_proc_no_su();
+                  susfs_set_current_proc_umounted();
+                  susfs_set_current_proc_umounted_for_zygote_next();
+                  goto do_susfs_work;
+              }
+
+              if (likely(ksu_is_manager_appid_valid()) && unlikely(is_uid_manager(ruid))) {
+                  disable_seccomp();
+                  pr_info("install fd for manager: %d\n", ruid);
+                  ksu_install_fd();
+                  return 0;
+              }
+
+              if (likely(is_appuid(ruid) && ksu_uid_should_umount(ruid))) {
+                  susfs_set_current_proc_no_su();
+                  susfs_set_current_proc_umounted();
+                  susfs_set_current_proc_umounted_for_zygote_next();
+                  goto do_susfs_work;
+              }
+
+              if (ksu_is_allow_uid_for_current(ruid)) {
+                  disable_seccomp();
+                  return 0;
+              }
+
+              susfs_set_current_proc_no_su();
+              return 0;
+
+          do_susfs_work:
+              ksu_handle_extra_susfs_work();
+              return 0;
+          }
+
+          int ksu_handle_setresuid(uid_t ruid, uid_t euid, uid_t suid)
+          {
+              uid_t cur_uid = current_uid().val;
+
+              if (cur_uid != 0)
+                  return 0;
+
+              if (susfs_is_sid_equal(current_cred(), susfs_zygote_sid))
+                  return handle_zygote_setresuid(ruid);
+
+              if (susfs_is_sid_equal(current_cred(), susfs_zygote_next_sid))
+                  return handle_zygote_next_setresuid(ruid);
+
+              return 0;
+          }
+
+          void __init ksu_setuid_hook_init(void)
+          {
+              ksu_kernel_umount_init();
+              ksu_mount_hide_init();
+          }
+
+          void __exit ksu_setuid_hook_exit(void)
+          {
+              pr_info("ksu_core_exit\n");
+              ksu_kernel_umount_exit();
+              ksu_mount_hide_exit();
+          }
+          '''.replace("          ", ""))
+          (ksu / "hook" / "setuid_hook.c.rej").unlink(missing_ok=True)
+          print("[FIX] KernelSU/kernel/hook/setuid_hook.c: updated for SuSFS v2.4.0")
+
+          # --- Fix 4: KernelSU/kernel/runtime/ksud_integration.c ---
+          ksud_c = ksu / "runtime" / "ksud_integration.c"
+          ktxt = ksud_c.read_text()
+          new_execveat = r'''extern int ksu_handle_execveat_init(struct filename *filename, struct user_arg_ptr *argv_user, struct user_arg_ptr *envp_user);
+
+          // IMPORTANT NOTE: the call from execve_handler_pre WON'T provided correct value for envp and flags in GKI version
+          int ksu_handle_execveat_ksud(int *fd, struct filename **filename_ptr,
+                                       struct user_arg_ptr *argv,
+                                       struct user_arg_ptr *envp, int *flags)
+          {
+              struct filename *filename;
+              static const char app_process[] = "/system/bin/app_process";
+
+              /* This applies to versions Android 10+ */
+              static const char system_bin_init[] = "/system/bin/init";
+
+              if (!filename_ptr)
+                  return 0;
+
+              filename = *filename_ptr;
+              if (IS_ERR(filename)) {
+                  return 0;
+              }
+
+              if (static_branch_unlikely(&is_init_second_stage_not_executed)) {
+                  if (unlikely(!memcmp(filename->name, system_bin_init, sizeof(system_bin_init) - 1) && argv)) {
+                      char buf[16];
+                      if (check_argv(*argv, 1, "second_stage", buf, sizeof(buf))) {
+                          pr_info("/system/bin/init second_stage executed\n");
+                          ksu_preinit_release();
+                          ksu_selinux_hide_handle_second_stage();
+                          apply_kernelsu_rules();
+                          cache_sid();
+                          setup_ksu_cred();
+                          ksu_feature_apply_forced();
+                          ksu_module_blacklist_apply();
+                          static_branch_disable(&is_init_second_stage_not_executed);
+                      }
+                  }
+              }
+
+              if (static_branch_unlikely(&is_first_zygote)) {
+                  if (unlikely(!memcmp(filename->name, app_process, sizeof(app_process) - 1) && argv)) {
+                      char buf[16];
+                      if (check_argv(*argv, 1, "-Xzygote", buf, sizeof(buf))) {
+                          pr_info("exec zygote, /data prepared, second_stage: %d\n", !static_key_enabled(&is_init_second_stage_not_executed));
+                          ksu_preinit_release();
+                          on_post_fs_data();
+                          static_branch_disable(&is_first_zygote);
+                      }
+                  }
+              }
+
+              return 0;
+          }
+
+          static ssize_t (*orig_read)'''.replace("          ", "")
+          ktxt_new, n = re.subn(
+              r"void ksu_handle_execveat_ksud\(const char \*path, struct user_arg_ptr \*argv\).*?static ssize_t \(\*orig_read\)",
+              new_execveat,
+              ktxt,
+              count=1,
+              flags=re.S,
+          )
+          assert n == 1, "Failed to patch ksu_handle_execveat_ksud in ksud_integration.c"
+          ksud_c.write_text(ktxt_new)
+          (ksu / "runtime" / "ksud_integration.c.rej").unlink(missing_ok=True)
+          print("[FIX] KernelSU/kernel/runtime/ksud_integration.c: updated for SuSFS v2.4.0")
+
+          # --- Fix 5: KernelSU/kernel/feature/selinux_hide.c ---
+          sel_c = ksu / "feature" / "selinux_hide.c"
+          stxt = sel_c.read_text()
+          for rm_inc in [
+              '#include "linux/kallsyms.h"\n',
+              '#include "hook/patch_memory.h"\n',
+              '#include "hook/lsm_hook.h"\n',
+          ]:
+              stxt = stxt.replace(rm_inc, "")
+          stxt, n1 = re.subn(
+              r"static bool ksu_selinux_hide_enabled __read_mostly = false;.*?static void initialize_fake_status\(\)",
+              (
+                  "bool ksu_selinux_hide_enabled __read_mostly = false;\n"
+                  "bool ksu_selinux_hide_running __read_mostly = false;\n\n"
+                  "DEFINE_STATIC_KEY_FALSE(fake_status_initialize_key);\n"
+                  "struct page *fake_status = NULL;\n\n"
+                  "void initialize_fake_status()"
+              ),
+              stxt,
+              count=1,
+              flags=re.S,
+          )
+          assert n1 == 1, "Failed to patch top block of selinux_hide.c"
+          stxt, n2 = re.subn(
+              r"typedef int \(\*sel_open_handle_status_fn\).*?static int selinux_hide_feature_get\(u64 \*value\)",
+              (
+                  "void ksu_selinux_hide_handle_second_stage()\n"
+                  "{\n"
+                  "    initialize_fake_status();\n"
+                  "    if (fake_status)\n"
+                  "        static_key_disable(&fake_status_initialize_key.key);\n"
+                  "    else\n"
+                  '        pr_warn("selinux_hide: fake status need late initialization\\n");\n'
+                  "}\n\n"
+                  "void ksu_selinux_hide_handle_post_fs_data()\n"
+                  "{\n"
+                  "    static_key_disable(&fake_status_initialize_key.key);\n"
+                  "    if (!fake_status)\n"
+                  '        pr_err("selinux_hide: fake status is not initialized after post-fs-data!\\n");\n'
+                  "}\n\n"
+                  "static int ksu_selinux_hide_enable()\n"
+                  "{\n"
+                  '    pr_info("selinux_hide: init selinux hide\\n");\n'
+                  "    if (!backup_sepolicy) {\n"
+                  '        pr_err("no backup sepolicy available, please save feature and reboot to retry!\\n");\n'
+                  "        return -EAGAIN;\n"
+                  "    }\n"
+                  "    return 0;\n"
+                  "}\n\n"
+                  "static int selinux_hide_feature_get(u64 *value)"
+              ),
+              stxt,
+              count=1,
+              flags=re.S,
+          )
+          assert n2 == 1, "Failed to patch bottom block of selinux_hide.c"
+          sel_c.write_text(stxt)
+          (ksu / "feature" / "selinux_hide.c.rej").unlink(missing_ok=True)
+          print("[FIX] KernelSU/kernel/feature/selinux_hide.c: updated for SuSFS v2.4.0")
+
+          # --- Fix 6: KernelSU/kernel/Kbuild (keep patch_memory.o for DarkNightSu mount_hide.o) ---
+          kb = ksu / "Kbuild"
+          kbtxt = kb.read_text()
+          if "hook/arm64/patch_memory.o" not in kbtxt:
+              kbtxt = kbtxt.replace(
+                  "kernelsu-objs += feature/mount_hide.o\n",
+                  "kernelsu-objs += feature/mount_hide.o\nkernelsu-objs += hook/arm64/patch_memory.o\n",
+                  1,
+              )
+              kb.write_text(kbtxt)
+              print("[FIX] KernelSU/kernel/Kbuild: re-added hook/arm64/patch_memory.o for mount_hide.o")
+          PYEOF
+
+          # Collect any remaining .rej files for diagnostics
           REJ_FILES=$(find "$KDIR" -name '*.rej' 2>/dev/null || true)
           REJ_COUNT=0
           if [ -n "$REJ_FILES" ]; then
@@ -225,9 +735,9 @@ jobs:
           fi
 
           echo "reject_count=$REJ_COUNT" >> "$GITHUB_OUTPUT"
-          echo "[+] Patch result: ksu_rc=$KSU_RC, kernel_rc=$KERN_RC, rejects=$REJ_COUNT"
+          echo "[+] Patch result after fixups: ksu_rc=$KSU_RC, kernel_rc=$KERN_RC, remaining_rejects=$REJ_COUNT"
 
-      - name: Configure defconfig (DarkNightSu + SuSFS v2.4.0 + Langsdorr)
+      - name: Configure defconfig (DarkNightSu + SuSFS v2.4.0 + MAX-ARAF)
         id: configure
         run: |
           KDIR="${{ github.workspace }}/kernel_src"
@@ -273,7 +783,7 @@ jobs:
           $SC --enable CONFIG_KSU_SUSFS_SUS_MAP
           $SC --enable CONFIG_KSU_SUSFS_PRIORITY_UID_FILTER
 
-          # Customize kernel LOCALVERSION & build user/host in builda13.sh
+          # Customize kernel LOCALVERSION (-MAX-ARAF) & build user/host in builda13.sh
           sed -i "s|LOCALVERSION=-langsdorff-\${XY_VERSION#@}-\${GIT_COMMIT}|LOCALVERSION=${LOCALVERSION_STR}|g" \
             "$KDIR/kernel_build/builda13.sh"
           sed -i "s|KBUILD_BUILD_USER=Langsdorff KBUILD_BUILD_HOST=langsdorff|KBUILD_BUILD_USER=max-araf KBUILD_BUILD_HOST=DarkNightCI|g" \
@@ -290,7 +800,7 @@ jobs:
           set -o pipefail
 
           # Run official Langsdorff A13 build script (builds Image, dtbs, first-stage ramdisk modules, signed boot.img + dtbo.img, TWRP .zip & Odin .tar)
-          XY_TAG="DarkNightSu-SuSFS2.4.0" VARIANT="$VARIANT" bash kernel_build/builda13.sh "$KDIR" \
+          XY_TAG="MAX-ARAF-DarkNightSu-SuSFS2.4.0" VARIANT="$VARIANT" bash kernel_build/builda13.sh "$KDIR" \
             2>&1 | tee "$DIAG_DIR/build.log"
 
           mkdir -p "${{ github.workspace }}/release"
@@ -302,7 +812,7 @@ jobs:
         if: success()
         uses: actions/upload-artifact@v4
         with:
-          name: Langsdorr-${{ steps.meta.outputs.kernel_version }}-A135F-DarkNightSu-SuSFS-v2.4.0
+          name: MAX-ARAF-${{ steps.meta.outputs.kernel_version }}-A135F-DarkNightSu-SuSFS-v2.4.0
           path: ${{ github.workspace }}/release/
           retention-days: 14
 
@@ -342,7 +852,7 @@ jobs:
             echo "| **Toolchain** | \`${{ env.TOOLCHAIN_CHOICE }}\` |"
             echo "| **DarkNightSu** | \`${{ env.DARKNIGHTSU_REF }}\` (commit \`${{ needs.build.outputs.ksu_commit || 'n/a' }}\`) |"
             echo "| **SuSFS** | \`${{ needs.build.outputs.susfs_version || 'unknown' }}\` (\`${{ env.SUSFS_BRANCH }}\`) |"
-            echo "| **Patch Rejects** | \`${{ needs.build.outputs.reject_count || '0' }}\` |"
+            echo "| **Remaining Rejects** | \`${{ needs.build.outputs.reject_count || '0' }}\` |"
             echo "| **KPM Enabled** | \`${{ env.ENABLE_KPM }}\` |"
             echo ""
             echo "### Stage Statuses"
