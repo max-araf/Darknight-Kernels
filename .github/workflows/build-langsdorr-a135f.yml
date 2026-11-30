@@ -1,0 +1,562 @@
+name: Build Langsdorr 5.10 Kernel (A135F Semi-GKI + DarkNightSu + SuSFS v2.4.0)
+
+on:
+  workflow_dispatch:
+    inputs:
+      kernel_repo:
+        description: "Langsdorr 5.10 kernel source Git URL (A14->A13 port)"
+        required: true
+        default: "http://172.106.1.94/qih360-kernel-5-10-272-a135f.git"
+      kernel_branch:
+        description: "Kernel source branch"
+        required: true
+        default: "main-2"
+      defconfig:
+        description: "Defconfig name (leave 'auto' to auto-detect A135F/Exynos850 defconfig)"
+        required: false
+        default: "auto"
+      localversion:
+        description: "Kernel LOCALVERSION name"
+        required: false
+        default: "-Langsdorr"
+      darknightsu_ref:
+        description: "DarkNightSu branch, tag, or commit (github.com/max-araf/DarkNightSu)"
+        required: false
+        default: "main"
+      susfs_branch:
+        description: "SuSFS v2.4.0 branch (auto detects android12-5.10 vs android13-5.10)"
+        type: choice
+        required: true
+        default: "auto"
+        options:
+          - auto
+          - gki-android13-5.10
+          - gki-android12-5.10
+      enable_kpm:
+        description: "Enable DarkNightSu KPM (CONFIG_KPM=y)"
+        type: boolean
+        required: false
+        default: true
+      toolchain:
+        description: "Clang toolchain for Linux 5.10"
+        type: choice
+        required: true
+        default: "aosp-r450784d"
+        options:
+          - aosp-r450784d
+          - zyc-clang-14
+      strict_patch:
+        description: "Fail immediately if any SuSFS patch hunk rejects (false = log rejects & continue)"
+        type: boolean
+        required: false
+        default: false
+
+permissions:
+  contents: read
+
+env:
+  ARCH: arm64
+  SUBARCH: arm64
+  KBUILD_BUILD_USER: max-araf
+  KBUILD_BUILD_HOST: DarkNightCI
+  CLANG_DIR: ${{ github.workspace }}/toolchain/clang
+  DIAG_DIR: ${{ github.workspace }}/diag
+
+jobs:
+  build:
+    name: Build Langsdorr 5.10 (SM-A135F)
+    runs-on: ubuntu-22.04
+    timeout-minutes: 90
+    outputs:
+      kernel_version: ${{ steps.meta.outputs.kernel_version }}
+      kdir: ${{ steps.clone_kernel.outputs.kdir }}
+      defconfig_used: ${{ steps.detect_config.outputs.defconfig }}
+      susfs_branch_used: ${{ steps.susfs.outputs.susfs_branch }}
+      susfs_version: ${{ steps.susfs.outputs.susfs_version }}
+      ksu_commit: ${{ steps.darknightsu.outputs.ksu_commit }}
+      reject_count: ${{ steps.susfs.outputs.reject_count }}
+      zip_name: ${{ steps.package.outputs.zip_name }}
+      stage_clone: ${{ steps.clone_kernel.outcome }}
+      stage_darknightsu: ${{ steps.darknightsu.outcome }}
+      stage_susfs: ${{ steps.susfs.outcome }}
+      stage_config: ${{ steps.configure.outcome }}
+      stage_compile: ${{ steps.compile.outcome }}
+      stage_package: ${{ steps.package.outcome }}
+
+    steps:
+      - name: Initialize diagnostics directory & free disk space
+        run: |
+          mkdir -p "$DIAG_DIR/rejects"
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android /usr/share/swift || true
+          df -h
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends \
+            bc bison build-essential ccache cpio curl device-tree-compiler \
+            flex git kmod libelf-dev libncurses5-dev libssl-dev lz4 \
+            pahole python3 python-is-python3 tar unzip wget xz-utils zip zstd
+
+      - name: Setup Clang toolchain (${{ inputs.toolchain }})
+        id: toolchain
+        run: |
+          mkdir -p "$CLANG_DIR"
+          if [ "${{ inputs.toolchain }}" = "aosp-r450784d" ]; then
+            echo "[+] Downloading AOSP Clang r450784d (official Android 13 5.10 toolchain)..."
+            curl -fSL "https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/refs/heads/android13-release/clang-r450784d.tar.gz" \
+              -o clang.tar.gz
+            tar -xzf clang.tar.gz -C "$CLANG_DIR"
+            rm -f clang.tar.gz
+          else
+            echo "[+] Downloading ZyC Clang 14.0.6..."
+            curl -fSL "https://github.com/ZyCromerZ/Clang/releases/download/14.0.6-20261022-release/Clang-14.0.6-20261022.tar.gz" \
+              -o clang.tar.gz
+            tar -xzf clang.tar.gz -C "$CLANG_DIR"
+            rm -f clang.tar.gz
+          fi
+          echo "$CLANG_DIR/bin" >> "$GITHUB_PATH"
+          "$CLANG_DIR/bin/clang" --version | tee "$DIAG_DIR/clang_version.txt"
+
+      - name: Clone Langsdorr 5.10 kernel source
+        id: clone_kernel
+        run: |
+          REPO="${{ inputs.kernel_repo }}"
+          BRANCH="${{ inputs.kernel_branch }}"
+          echo "[+] Cloning $REPO (branch: $BRANCH)..."
+          git config --global http.postBuffer 524288000
+          git config --global http.lowSpeedLimit 0
+          git config --global http.lowSpeedTime 999999
+
+          if ! git clone --depth=1 -b "$BRANCH" "$REPO" kernel_src; then
+            echo "[!] Shallow clone failed, retrying full clone..."
+            rm -rf kernel_src
+            git clone -b "$BRANCH" "$REPO" kernel_src
+          fi
+
+          # Auto-detect whether kernel root is in kernel_src/common or kernel_src
+          if [ -f "kernel_src/common/Makefile" ] && [ -d "kernel_src/common/arch/arm64" ]; then
+            KDIR="${{ github.workspace }}/kernel_src/common"
+          elif [ -f "kernel_src/Makefile" ] && [ -d "kernel_src/arch/arm64" ]; then
+            KDIR="${{ github.workspace }}/kernel_src"
+          else
+            echo "::error::Could not locate kernel Makefile + arch/arm64 inside cloned repo!"
+            ls -la kernel_src | tee "$DIAG_DIR/repo_root_listing.txt"
+            exit 1
+          fi
+
+          echo "kdir=$KDIR" >> "$GITHUB_OUTPUT"
+          echo "[+] Detected kernel directory: $KDIR"
+          ls -la "$KDIR/arch/arm64/configs/" > "$DIAG_DIR/available_defconfigs.txt"
+          git -C "$KDIR" log -n 5 --oneline > "$DIAG_DIR/kernel_commits.txt" || true
+
+      - name: Extract kernel version metadata
+        id: meta
+        run: |
+          KDIR="${{ steps.clone_kernel.outputs.kdir }}"
+          VER=$(grep -m1 '^VERSION =' "$KDIR/Makefile" | awk '{print $3}')
+          PATCH=$(grep -m1 '^PATCHLEVEL =' "$KDIR/Makefile" | awk '{print $3}')
+          SUB=$(grep -m1 '^SUBLEVEL =' "$KDIR/Makefile" | awk '{print $3}')
+          KVER="${VER}.${PATCH}.${SUB}"
+          echo "kernel_version=$KVER" >> "$GITHUB_OUTPUT"
+          echo "[+] Kernel version detected: $KVER"
+
+      - name: Detect A135F / Exynos 850 defconfig
+        id: detect_config
+        run: |
+          KDIR="${{ steps.clone_kernel.outputs.kdir }}"
+          CFG_DIR="$KDIR/arch/arm64/configs"
+          REQ="${{ inputs.defconfig }}"
+
+          if [ "$REQ" != "auto" ] && [ -n "$REQ" ]; then
+            if [ -f "$CFG_DIR/$REQ" ]; then
+              DEFCONFIG="$REQ"
+            else
+              echo "::error::Requested defconfig '$REQ' not found in $CFG_DIR"
+              ls -1 "$CFG_DIR"
+              exit 1
+            fi
+          else
+            DEFCONFIG=""
+            for cand in \
+              exynos850-a13nsxx_defconfig \
+              exynos850-a13_defconfig \
+              a13nsxx_defconfig \
+              a135f_defconfig \
+              a13_defconfig \
+              exynos850-a14nsxx_defconfig \
+              exynos850-a14_defconfig \
+              a14nsxx_defconfig \
+              a145f_defconfig \
+              exynos3830_defconfig \
+              gki_defconfig; do
+              if [ -f "$CFG_DIR/$cand" ]; then
+                DEFCONFIG="$cand"
+                break
+              fi
+            done
+
+            if [ -z "$DEFCONFIG" ]; then
+              DEFCONFIG=$(ls -1 "$CFG_DIR" | grep -iE 'a13|a14|exynos850|3830' | head -n 1 || true)
+            fi
+
+            if [ -z "$DEFCONFIG" ]; then
+              echo "::error::Could not auto-detect defconfig. Check available_defconfigs.txt in diagnostics and pass 'defconfig' input."
+              ls -1 "$CFG_DIR"
+              exit 1
+            fi
+          fi
+
+          echo "defconfig=$DEFCONFIG" >> "$GITHUB_OUTPUT"
+          echo "[+] Selected defconfig: $DEFCONFIG"
+
+      - name: Integrate DarkNightSu (built-in for Semi-GKI Boot Header v2)
+        id: darknightsu
+        run: |
+          KDIR="${{ steps.clone_kernel.outputs.kdir }}"
+          cd "$KDIR"
+          curl -fSL "https://raw.githubusercontent.com/max-araf/DarkNightSu/${{ inputs.darknightsu_ref }}/kernel/setup.sh" -o setup_ksu.sh
+          chmod +x setup_ksu.sh
+          sh setup_ksu.sh "${{ inputs.darknightsu_ref }}"
+          rm -f setup_ksu.sh
+
+          KSU_SHA=$(git -C "$KDIR/KernelSU" rev-parse --short=8 HEAD 2>/dev/null || echo "unknown")
+          echo "ksu_commit=$KSU_SHA" >> "$GITHUB_OUTPUT"
+          echo "[+] DarkNightSu integrated at commit: $KSU_SHA"
+
+      - name: Integrate SuSFS v2.4.0 (5.10 Semi-GKI)
+        id: susfs
+        run: |
+          KDIR="${{ steps.clone_kernel.outputs.kdir }}"
+          REQ_BR="${{ inputs.susfs_branch }}"
+
+          if [ "$REQ_BR" = "auto" ]; then
+            if grep -rq "android13-5.10" "$KDIR/build.config"* "$KDIR/Makefile" "$KDIR/arch/arm64/configs/" 2>/dev/null; then
+              SUSFS_BR="gki-android13-5.10"
+            elif grep -rq "android12-5.10" "$KDIR/build.config"* "$KDIR/Makefile" "$KDIR/arch/arm64/configs/" 2>/dev/null; then
+              SUSFS_BR="gki-android12-5.10"
+            else
+              # Samsung A14 4G (SM-A145F, Exynos 850) shipped with Android 13 5.10
+              SUSFS_BR="gki-android13-5.10"
+            fi
+          else
+            SUSFS_BR="$REQ_BR"
+          fi
+
+          echo "[+] Cloning simonpunk/susfs4ksu (branch: $SUSFS_BR)..."
+          git clone --depth=1 -b "$SUSFS_BR" https://gitlab.com/simonpunk/susfs4ksu.git susfs4ksu
+
+          SUSFS_VER=$(grep -oP '#define SUSFS_VERSION "\K[^"]+' susfs4ksu/kernel_patches/include/linux/susfs.h || echo "unknown")
+          echo "susfs_branch=$SUSFS_BR" >> "$GITHUB_OUTPUT"
+          echo "susfs_version=$SUSFS_VER" >> "$GITHUB_OUTPUT"
+          echo "[+] SuSFS version verified: $SUSFS_VER ($SUSFS_BR)"
+
+          if [ "$SUSFS_VER" != "v2.4.0" ]; then
+            echo "::warning::Expected SuSFS v2.4.0, found $SUSFS_VER on branch $SUSFS_BR"
+          fi
+
+          # 1. Patch DarkNightSu (KernelSU) for SuSFS v2.4.0
+          echo "[+] Applying 10_enable_susfs_for_ksu.patch to KernelSU..."
+          set +e
+          patch -p1 --fuzz=3 --forward -d "$KDIR/KernelSU" \
+            < susfs4ksu/kernel_patches/KernelSU/10_enable_susfs_for_ksu.patch \
+            | tee "$DIAG_DIR/patch_ksu_susfs.log"
+          KSU_PATCH_RC=${PIPESTATUS[0]}
+
+          # 2. Copy SuSFS kernel source & header files
+          echo "[+] Copying SuSFS fs/ and include/linux/ files..."
+          cp -rv susfs4ksu/kernel_patches/fs/* "$KDIR/fs/"
+          cp -rv susfs4ksu/kernel_patches/include/linux/* "$KDIR/include/linux/"
+
+          # 3. Apply 5.10 kernel patch
+          KPATCH="susfs4ksu/kernel_patches/50_add_susfs_in_${SUSFS_BR}.patch"
+          echo "[+] Applying $KPATCH to kernel source..."
+          patch -p1 --fuzz=3 --forward -d "$KDIR" < "$KPATCH" \
+            | tee "$DIAG_DIR/patch_kernel_susfs.log"
+          KERN_PATCH_RC=${PIPESTATUS[0]}
+          set -e
+
+          # Collect any rejected hunks for diagnostics
+          REJ_FILES=$(find "$KDIR" -name '*.rej' 2>/dev/null || true)
+          REJ_COUNT=0
+          if [ -n "$REJ_FILES" ]; then
+            while IFS= read -r rf; do
+              [ -z "$rf" ] && continue
+              REJ_COUNT=$((REJ_COUNT + 1))
+              REL="${rf#$KDIR/}"
+              mkdir -p "$DIAG_DIR/rejects/$(dirname "$REL")"
+              cp "$rf" "$DIAG_DIR/rejects/$REL"
+              echo "::warning::Patch reject: $REL"
+            done <<< "$REJ_FILES"
+          fi
+
+          echo "reject_count=$REJ_COUNT" >> "$GITHUB_OUTPUT"
+          echo "[+] Patch summary: ksu_rc=$KSU_PATCH_RC, kernel_rc=$KERN_PATCH_RC, rejects=$REJ_COUNT"
+
+          if [ "${{ inputs.strict_patch }}" = "true" ] && [ "$REJ_COUNT" -gt 0 ]; then
+            echo "::error::Strict patch mode enabled and $REJ_COUNT reject(s) occurred. Inspect Langsdorr-Diagnostics artifact."
+            exit 1
+          fi
+
+      - name: Configure kernel (.config for Langsdorr + DarkNightSu + SuSFS v2.4.0)
+        id: configure
+        run: |
+          KDIR="${{ steps.clone_kernel.outputs.kdir }}"
+          DEFCONFIG="${{ steps.detect_config.outputs.defconfig }}"
+          cd "$KDIR"
+
+          MAKE_ARGS=(
+            O=out
+            ARCH=arm64
+            LLVM=1
+            LLVM_IAS=1
+            CC=clang
+            LD=ld.lld
+            AR=llvm-ar
+            NM=llvm-nm
+            OBJCOPY=llvm-objcopy
+            OBJDUMP=llvm-objdump
+            STRIP=llvm-strip
+            CROSS_COMPILE=aarch64-linux-gnu-
+            CROSS_COMPILE_COMPAT=arm-linux-gnueabi-
+          )
+
+          make "${MAKE_ARGS[@]}" "$DEFCONFIG"
+
+          SC="$KDIR/scripts/config --file $KDIR/out/.config"
+
+          # Kernel name: Langsdorr 5.10.xx
+          $SC --set-str CONFIG_LOCALVERSION "${{ inputs.localversion }}"
+          $SC --disable CONFIG_LOCALVERSION_AUTO
+
+          # Core prerequisites for DarkNightSu (built-in) & preinit runner
+          $SC --enable CONFIG_KSU
+          $SC --enable CONFIG_KSU_MANUAL_SU
+          $SC --enable CONFIG_KPROBES
+          $SC --enable CONFIG_HAVE_KPROBES
+          $SC --enable CONFIG_KPROBE_EVENTS
+          $SC --enable CONFIG_EXT4_FS
+          $SC --enable CONFIG_OVERLAY_FS
+          $SC --enable CONFIG_TMPFS_XATTR
+          $SC --enable CONFIG_TMPFS_POSIX_ACL
+          $SC --enable CONFIG_HEADERS_INSTALL
+
+          # Optional DarkNightSu KPM
+          if [ "${{ inputs.enable_kpm }}" = "true" ]; then
+            $SC --enable CONFIG_KPM
+            $SC --enable CONFIG_KALLSYMS
+            $SC --enable CONFIG_KALLSYMS_ALL
+          else
+            $SC --disable CONFIG_KPM
+          fi
+
+          # SuSFS v2.4.0 full feature set
+          $SC --enable CONFIG_KSU_SUSFS
+          $SC --enable CONFIG_KSU_SUSFS_SUS_PATH
+          $SC --enable CONFIG_KSU_SUSFS_SUS_MOUNT
+          $SC --enable CONFIG_KSU_SUSFS_SUS_KSTAT
+          $SC --enable CONFIG_KSU_SUSFS_SPOOF_UNAME
+          $SC --enable CONFIG_KSU_SUSFS_ENABLE_LOG
+          $SC --enable CONFIG_KSU_SUSFS_HIDE_KSU_SUSFS_SYMBOLS
+          $SC --enable CONFIG_KSU_SUSFS_SPOOF_CMDLINE_OR_BOOTCONFIG
+          $SC --enable CONFIG_KSU_SUSFS_OPEN_REDIRECT
+          $SC --enable CONFIG_KSU_SUSFS_SUS_MAP
+          $SC --enable CONFIG_KSU_SUSFS_PRIORITY_UID_FILTER
+
+          # Samsung Exynos 850 (A14->A13 Semi-GKI Boot Header v2) stability & security bypasses
+          for opt in \
+            CONFIG_UH \
+            CONFIG_UH_RKP \
+            CONFIG_UH_LKMAUTH \
+            CONFIG_UH_LKM_BLOCK \
+            CONFIG_RKP \
+            CONFIG_KDP \
+            CONFIG_SECURITY_DEFEX \
+            CONFIG_PROCA \
+            CONFIG_FIVE \
+            CONFIG_TIMA \
+            CONFIG_SAMSUNG_PRODUCT_SHIP; do
+            $SC --disable "$opt"
+          done
+
+          make "${MAKE_ARGS[@]}" olddefconfig
+
+          grep -E 'CONFIG_(KSU|KPM|LOCALVERSION|KPROBES|HEADERS_INSTALL|LTO)' "$KDIR/out/.config" \
+            | sort > "$DIAG_DIR/ksu_susfs_config.txt" || true
+          cat "$DIAG_DIR/ksu_susfs_config.txt"
+
+      - name: Compile Langsdorr 5.10 kernel
+        id: compile
+        run: |
+          KDIR="${{ steps.clone_kernel.outputs.kdir }}"
+          cd "$KDIR"
+
+          MAKE_ARGS=(
+            O=out
+            ARCH=arm64
+            LLVM=1
+            LLVM_IAS=1
+            CC=clang
+            LD=ld.lld
+            AR=llvm-ar
+            NM=llvm-nm
+            OBJCOPY=llvm-objcopy
+            OBJDUMP=llvm-objdump
+            STRIP=llvm-strip
+            CROSS_COMPILE=aarch64-linux-gnu-
+            CROSS_COMPILE_COMPAT=arm-linux-gnueabi-
+          )
+
+          # Install UAPI headers first so DarkNightSu preinit/runner.elf builds cleanly
+          make -j"$(nproc)" "${MAKE_ARGS[@]}" headers_install 2>&1 | tee "$DIAG_DIR/build.log"
+
+          # Build monolithic/Semi-GKI Image (and Image.gz if target uses it)
+          set -o pipefail
+          make -j"$(nproc)" "${MAKE_ARGS[@]}" Image 2>&1 | tee -a "$DIAG_DIR/build.log"
+
+          ls -lh "$KDIR/out/arch/arm64/boot/" | tee "$DIAG_DIR/boot_outputs.txt"
+          if [ ! -f "$KDIR/out/arch/arm64/boot/Image" ] && [ ! -f "$KDIR/out/arch/arm64/boot/Image.gz" ]; then
+            echo "::error::Kernel Image not produced!"
+            exit 1
+          fi
+
+      - name: Package AnyKernel3 flashable ZIP (Boot Header v2, SM-A135F)
+        id: package
+        run: |
+          KDIR="${{ steps.clone_kernel.outputs.kdir }}"
+          KVER="${{ steps.meta.outputs.kernel_version }}"
+          DATE=$(date +%Y%m%d-%H%M)
+          ZIP_NAME="Langsdorr-${KVER}-A135F-DarkNightSu-SuSFS-v2.4.0-${DATE}.zip"
+
+          git clone --depth=1 https://github.com/osm0sis/AnyKernel3.git AnyKernel3
+          rm -rf AnyKernel3/.git AnyKernel3/README.md AnyKernel3/modules AnyKernel3/patch AnyKernel3/ramdisk
+
+          # Copy built kernel Image (Exynos 850 Boot Header v2 uses uncompressed Image)
+          if [ -f "$KDIR/out/arch/arm64/boot/Image" ]; then
+            cp "$KDIR/out/arch/arm64/boot/Image" AnyKernel3/Image
+          elif [ -f "$KDIR/out/arch/arm64/boot/Image.gz" ]; then
+            cp "$KDIR/out/arch/arm64/boot/Image.gz" AnyKernel3/Image.gz
+          fi
+
+          # Write A135F / A14-port Boot Header v2 anykernel.sh
+          cat << 'EOF' > AnyKernel3/anykernel.sh
+          ### AnyKernel3 Ramdisk Mod Script
+          ## osm0sis @ xda-developers
+          ## Configured for Samsung Galaxy A13 4G (SM-A135F, Exynos 850, A14->A13 5.10 Port, Boot Header v2)
+
+          properties() { '
+          kernel.string=Langsdorr 5.10 (A135F Semi-GKI) + DarkNightSu + SuSFS v2.4.0 by MAX ARAF
+          do.devicecheck=0
+          do.modules=0
+          do.systemless=1
+          do.cleanup=1
+          do.cleanuponabort=0
+          device.name1=a13
+          device.name2=a13nsxx
+          device.name3=a135f
+          device.name4=a14
+          device.name5=a14nsxx
+          supported.versions=13 - 16
+          supported.patchlevels=
+          '; }
+
+          block=auto;
+          is_slot_device=0;
+          ramdisk_compression=auto;
+          patch_vbmeta_flag=auto;
+
+          . tools/ak3-core.sh;
+
+          dump_boot;
+          write_boot;
+          EOF
+
+          mkdir -p "${{ github.workspace }}/release"
+          (cd AnyKernel3 && zip -r9 "${{ github.workspace }}/release/$ZIP_NAME" .)
+          cp "$KDIR/out/arch/arm64/boot/Image"* "${{ github.workspace }}/release/" 2>/dev/null || true
+
+          echo "zip_name=$ZIP_NAME" >> "$GITHUB_OUTPUT"
+          ls -lh "${{ github.workspace }}/release/"
+
+      - name: Upload Langsdorr Kernel Artifact
+        if: success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.package.outputs.zip_name }}
+          path: |
+            ${{ github.workspace }}/release/*.zip
+            ${{ github.workspace }}/release/Image*
+          retention-days: 14
+
+      - name: Stage diagnostics bundle
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: langsdorr-diag-stage
+          path: ${{ env.DIAG_DIR }}
+          if-no-files-found: ignore
+          retention-days: 7
+
+  diagnostics:
+    name: Unified Build Diagnostics Summary
+    needs: build
+    if: always()
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Download staged diagnostics
+        uses: actions/download-artifact@v4
+        continue-on-error: true
+        with:
+          name: langsdorr-diag-stage
+          path: diag
+
+      - name: Write unified summary to GITHUB_STEP_SUMMARY
+        run: |
+          {
+            echo "## Langsdorr 5.10 Kernel Build Diagnostics (SM-A135F)"
+            echo ""
+            echo "| Field | Value |"
+            echo "| --- | --- |"
+            echo "| **Target Device** | Samsung Galaxy A13 4G (SM-A135F, Exynos 850, A14→A13 Port, Boot Header v2) |"
+            echo "| **Kernel Source** | \`${{ inputs.kernel_repo }}\` (\`${{ inputs.kernel_branch }}\`) |"
+            echo "| **Kernel Version** | \`${{ needs.build.outputs.kernel_version || 'unknown' }}${{ inputs.localversion }}\` |"
+            echo "| **Defconfig** | \`${{ needs.build.outputs.defconfig_used || 'not detected' }}\` |"
+            echo "| **DarkNightSu** | \`${{ inputs.darknightsu_ref }}\` (commit \`${{ needs.build.outputs.ksu_commit || 'n/a' }}\`) |"
+            echo "| **SuSFS** | \`${{ needs.build.outputs.susfs_version || 'unknown' }}\` (\`${{ needs.build.outputs.susfs_branch_used || 'n/a' }}\`) |"
+            echo "| **Patch Rejects** | \`${{ needs.build.outputs.reject_count || '0' }}\` |"
+            echo "| **KPM Enabled** | \`${{ inputs.enable_kpm }}\` |"
+            echo "| **Output ZIP** | \`${{ needs.build.outputs.zip_name || 'not produced' }}\` |"
+            echo ""
+            echo "### Stage Statuses"
+            echo ""
+            echo "| Stage | Status |"
+            echo "| --- | --- |"
+            echo "| Clone Kernel | \`${{ needs.build.outputs.stage_clone || 'skipped' }}\` |"
+            echo "| DarkNightSu Integration | \`${{ needs.build.outputs.stage_darknightsu || 'skipped' }}\` |"
+            echo "| SuSFS v2.4.0 Patching | \`${{ needs.build.outputs.stage_susfs || 'skipped' }}\` |"
+            echo "| Defconfig & Kconfig | \`${{ needs.build.outputs.stage_config || 'skipped' }}\` |"
+            echo "| Kernel Compile | \`${{ needs.build.outputs.stage_compile || 'skipped' }}\` |"
+            echo "| AnyKernel3 Package | \`${{ needs.build.outputs.stage_package || 'skipped' }}\` |"
+            echo ""
+            if [ -d diag/rejects ] && [ -n "$(find diag/rejects -type f 2>/dev/null)" ]; then
+              echo "### SuSFS Patch Rejects Found"
+              echo '```'
+              find diag/rejects -type f | sed 's|^diag/rejects/||'
+              echo '```'
+              echo ""
+            fi
+            if [ -f diag/build.log ] && [ "${{ needs.build.result }}" != "success" ]; then
+              echo "### Last 80 Lines of Build Log"
+              echo '```'
+              tail -n 80 diag/build.log
+              echo '```'
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload unified Langsdorr-Diagnostics artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Langsdorr-Diagnostics
+          path: diag/
+          if-no-files-found: ignore
+          retention-days: 14
