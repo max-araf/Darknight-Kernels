@@ -637,7 +637,7 @@ jobs:
           static ssize_t (*orig_read)'''.replace("          ", "")
           ktxt_new, n = re.subn(
               r"void ksu_handle_execveat_ksud\(const char \*path, struct user_arg_ptr \*argv\).*?static ssize_t \(\*orig_read\)",
-              new_execveat,
+              lambda _: new_execveat,
               ktxt,
               count=1,
               flags=re.S,
@@ -658,7 +658,7 @@ jobs:
               stxt = stxt.replace(rm_inc, "")
           stxt, n1 = re.subn(
               r"static bool ksu_selinux_hide_enabled __read_mostly = false;.*?static void initialize_fake_status\(\)",
-              (
+              lambda _: (
                   "bool ksu_selinux_hide_enabled __read_mostly = false;\n"
                   "bool ksu_selinux_hide_running __read_mostly = false;\n\n"
                   "DEFINE_STATIC_KEY_FALSE(fake_status_initialize_key);\n"
@@ -672,7 +672,7 @@ jobs:
           assert n1 == 1, "Failed to patch top block of selinux_hide.c"
           stxt, n2 = re.subn(
               r"typedef int \(\*sel_open_handle_status_fn\).*?static int selinux_hide_feature_get\(u64 \*value\)",
-              (
+              lambda _: (
                   "void ksu_selinux_hide_handle_second_stage()\n"
                   "{\n"
                   "    initialize_fake_status();\n"
